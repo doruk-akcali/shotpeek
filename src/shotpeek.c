@@ -388,6 +388,56 @@ static HFONT     SnipFont;
 static bool      Selecting;
 static POINT     SelFrom, SelTo;          // Client coordinates
 
+// Two selection modes, picked in a toolbar at the top of the screen (like Snipping Tool's), or with
+// R / F / Tab (Doruk, 2026-12-01). Free-drag: the dragged outline is cut out of its smallest fitting
+// rectangle, and the parts outside the outline are filled with the shot's background colour.
+enum { MODE_RECT, MODE_FREE };
+static int       SnipMode;                // Every capture starts as a rectangle (Doruk, 2026-12-01)
+static POINT    *FreePts;                 // Free-drag outline, client coordinates
+static int       FreeCount, FreeCap;
+static RECT      ToolBar, ToolBtn[2];     // Toolbar and its two buttons, client coordinates
+static int       ToolHover = -1;          // Button under the mouse, or -1
+static float     SnipScale = 1;           // Display scale of the monitor the toolbar is on
+
+static void SetSnipMode(int mode)
+{
+	if (mode == SnipMode) return;
+	SnipMode = mode;
+	if (Snip) InvalidateRect(Snip, NULL, FALSE);
+}
+
+static void AddFreePoint(POINT pt)
+{
+	if (FreeCount) {
+		POINT last = FreePts[FreeCount - 1];
+		if (abs(pt.x - last.x) + abs(pt.y - last.y) < 2) return;
+	}
+	if (FreeCount == FreeCap) {
+		int cap = FreeCap ? FreeCap * 2 : 1024;
+		POINT *grown = realloc(FreePts, (size_t)cap * sizeof *grown);
+		if (!grown) return;
+		FreePts = grown; FreeCap = cap;
+	}
+	FreePts[FreeCount++] = pt;
+}
+
+static RECT FreeBounds(void)
+{
+	RECT r = {SnipW, SnipH, 0, 0};
+	for (int i = 0; i < FreeCount; i++) {
+		r.left = min(r.left, FreePts[i].x); r.top = min(r.top, FreePts[i].y);
+		r.right = max(r.right, FreePts[i].x + 1); r.bottom = max(r.bottom, FreePts[i].y + 1);
+	}
+	if (!FreeCount) SetRectEmpty(&r);
+	return r;
+}
+
+static int ToolButtonAt(POINT pt)
+{
+	for (int i = 0; i < 2; i++) if (PtInRect(&ToolBtn[i], pt)) return i;
+	return -1;
+}
+
 static RECT SelRect(void)
 {
 	RECT r = {min(SelFrom.x, SelTo.x), min(SelFrom.y, SelTo.y), max(SelFrom.x, SelTo.x) + 1, max(SelFrom.y, SelTo.y) + 1};
@@ -416,6 +466,8 @@ static void EndSnip(void)
 	if (SnipFont) DeleteObject(SnipFont);
 	SnipFont = NULL;
 	SnipPixels = NULL; // Owned by SnipBrightBmp
+	FreeCount = 0;
+	ToolHover = -1;
 }
 
 static void CopyToClipboard(const uint32_t *top, int w, int h) // CF_DIB, bottom-up 32 bpp
@@ -437,13 +489,79 @@ static void CopyToClipboard(const uint32_t *top, int w, int h) // CF_DIB, bottom
 	}
 }
 
+// Free-drag: everything in the crop outside the outline becomes the background colour, read from
+// the pixels just inside the outline (the most common colour there, averaged within its bucket),
+// so text cut out of a grey panel ends up on a clean rectangle of the same grey.
+static void FillOutsideOutline(uint32_t *crop, int w, int h, RECT r)
+{
+	if (FreeCount < 3) return;
+	HDC screen = GetDC(NULL);
+	uint32_t *mask = NULL;
+	HBITMAP bmp = MakeDib(screen, w, h, &mask);
+	HDC dc = CreateCompatibleDC(screen);
+	ReleaseDC(NULL, screen);
+	if (!bmp || !dc) { if (bmp) DeleteObject(bmp); if (dc) DeleteDC(dc); return; }
+	HGDIOBJ old = SelectObject(dc, bmp);
+	memset(mask, 0, (size_t)w * h * 4);
+	POINT *pts = malloc((size_t)FreeCount * sizeof *pts);
+	if (!pts) { SelectObject(dc, old); DeleteDC(dc); DeleteObject(bmp); return; }
+	for (int i = 0; i < FreeCount; i++) pts[i] = (POINT){FreePts[i].x - r.left, FreePts[i].y - r.top};
+	SetPolyFillMode(dc, WINDING); // A loop that crosses itself still keeps everything it encircles
+	HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(WHITE_BRUSH)), oldPen = SelectObject(dc, GetStockObject(WHITE_PEN));
+	Polygon(dc, pts, FreeCount);
+	SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
+	GdiFlush();
+	free(pts);
+
+	// Background colour: histogram of the inside pixels that touch the outside (5 bits per channel)
+	uint32_t *bins = calloc(32768, sizeof *bins);
+	uint64_t sum[3] = {0};
+	bool anyOutside = false;
+	if (bins) {
+		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+			size_t i = (size_t)y * w + x;
+			if (!(mask[i] & 0xFF)) { anyOutside = true; continue; }
+			bool edge = false; // Within 2 px of the outside
+			for (int dy = -2; dy <= 2 && !edge; dy++) for (int dx = -2; dx <= 2 && !edge; dx++) {
+				int nx = x + dx, ny = y + dy;
+				edge = nx < 0 || ny < 0 || nx >= w || ny >= h ? false : !(mask[(size_t)ny * w + nx] & 0xFF);
+			}
+			if (!edge) continue;
+			uint32_t c = crop[i];
+			bins[(c >> 19 & 31) << 10 | (c >> 11 & 31) << 5 | (c >> 3 & 31)]++;
+		}
+		int best = 0;
+		for (int k = 1; k < 32768; k++) if (bins[k] > bins[best]) best = k;
+		uint32_t n = 0;
+		if (bins[best]) for (size_t i = 0; i < (size_t)w * h; i++) {
+			uint32_t c = crop[i];
+			if (!(mask[i] & 0xFF) || (int)((c >> 19 & 31) << 10 | (c >> 11 & 31) << 5 | (c >> 3 & 31)) != best) continue;
+			sum[0] += c >> 16 & 0xFF; sum[1] += c >> 8 & 0xFF; sum[2] += c & 0xFF; n++;
+		}
+		if (anyOutside && n) {
+			uint32_t bg = 0xFF000000 | (uint32_t)(sum[0] / n) << 16 | (uint32_t)(sum[1] / n) << 8 | (uint32_t)(sum[2] / n);
+			for (size_t i = 0; i < (size_t)w * h; i++) if (!(mask[i] & 0xFF)) crop[i] = bg;
+		}
+		free(bins);
+	}
+	SelectObject(dc, old);
+	DeleteDC(dc);
+	DeleteObject(bmp);
+}
+
 static void FinishSnip(void)
 {
+	bool free_ = SnipMode == MODE_FREE;
 	RECT r = SelRect();
+	if (free_) {
+		r = FreeBounds();
+		IntersectRect(&r, &r, &(RECT){0, 0, SnipW, SnipH});
+	}
 	int w = r.right - r.left, h = r.bottom - r.top;
 	if (w < 4 || h < 4) { EndSnip(); return; } // A click, not a box: cancel
 	uint32_t *crop = malloc((size_t)w * h * 4);
 	if (crop) for (int y = 0; y < h; y++) memcpy(crop + (size_t)y * w, SnipPixels + (size_t)(r.top + y) * SnipW + r.left, (size_t)w * 4);
+	if (crop && free_) FillOutsideOutline(crop, w, h, r);
 	EndSnip(); // Overlay gone before the (slower) file write
 	if (!crop) return;
 
@@ -461,15 +579,108 @@ static void FinishSnip(void)
 	free(crop);
 }
 
+static void PaintToolbar(HDC dc)
+{
+	float s = SnipScale;
+	int radius = ToolBar.bottom - ToolBar.top;
+	HBRUSH pill = CreateSolidBrush(RGB(32, 32, 32));
+	HPEN rim = CreatePen(PS_SOLID, max(1, (int)s), RGB(78, 78, 78));
+	HGDIOBJ oldBrush = SelectObject(dc, pill), oldPen = SelectObject(dc, rim);
+	RoundRect(dc, ToolBar.left, ToolBar.top, ToolBar.right, ToolBar.bottom, radius * 2 / 3, radius * 2 / 3);
+	SelectObject(dc, GetStockObject(NULL_PEN));
+	for (int i = 0; i < 2; i++) {
+		RECT b = ToolBtn[i];
+		bool on = i == SnipMode, hot = i == ToolHover;
+		if (on || hot) {
+			HBRUSH fill = CreateSolidBrush(on ? RGB(72, 72, 72) : RGB(52, 52, 52));
+			SelectObject(dc, fill);
+			int br = (b.bottom - b.top) / 2;
+			RoundRect(dc, b.left, b.top, b.right + 1, b.bottom + 1, br, br);
+			SelectObject(dc, pill);
+			DeleteObject(fill);
+		}
+		// Icons: a rectangle, and a free-drawn loop
+		COLORREF ink = on ? RGB(250, 250, 250) : RGB(200, 200, 200);
+		HPEN pen = CreatePen(PS_SOLID, max(1, (int)(1.6f * s + 0.5f)), ink);
+		SelectObject(dc, pen);
+		SelectObject(dc, GetStockObject(NULL_BRUSH));
+		int cx = (b.left + b.right) / 2, cy = (b.top + b.bottom) / 2;
+		int iw = (int)(9 * s), ih = (int)(7 * s);
+		if (i == MODE_RECT) {
+			Rectangle(dc, cx - iw, cy - ih, cx + iw + 1, cy + ih + 1);
+		} else {
+			POINT loop[13] = {
+				{cx - iw, cy + ih / 3},
+				{cx - iw, cy - ih * 2 / 3}, {cx - iw / 3, cy - ih - (int)s}, {cx + iw / 4, cy - ih * 2 / 3},
+				{cx + iw * 2 / 3, cy - ih / 3}, {cx + iw + (int)s, cy - ih}, {cx + iw, cy},
+				{cx + iw, cy + ih * 2 / 3}, {cx + iw / 3, cy + ih + (int)s}, {cx - iw / 4, cy + ih * 2 / 3},
+				{cx - iw / 2, cy + ih / 2}, {cx - iw - (int)s, cy + ih + (int)s}, {cx - iw, cy + ih / 3},
+			};
+			PolyBezier(dc, loop, 13);
+		}
+		SelectObject(dc, GetStockObject(NULL_PEN));
+		DeleteObject(pen);
+	}
+	SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
+	DeleteObject(pill); DeleteObject(rim);
+
+	// Mode name and keys, under the toolbar while hovering a button
+	if (ToolHover >= 0) {
+		const wchar_t *tip = ToolHover == MODE_RECT ? L"Rectangle  (R)" : L"Free-drag  (F)";
+		int len = (int)wcslen(tip);
+		HGDIOBJ oldFont = SelectObject(dc, SnipFont);
+		SIZE ts; GetTextExtentPoint32W(dc, tip, len, &ts);
+		int padX = ts.cy / 2, padY = ts.cy / 5;
+		int lw = ts.cx + 2 * padX, lh = ts.cy + 2 * padY;
+		int lx = (ToolBtn[ToolHover].left + ToolBtn[ToolHover].right) / 2 - lw / 2, ly = ToolBar.bottom + (int)(6 * s);
+		HBRUSH tb = CreateSolidBrush(RGB(32, 32, 32));
+		HGDIOBJ ob = SelectObject(dc, tb), op = SelectObject(dc, GetStockObject(NULL_PEN));
+		RoundRect(dc, lx, ly, lx + lw + 1, ly + lh + 1, lh / 2, lh / 2);
+		SelectObject(dc, ob); SelectObject(dc, op);
+		DeleteObject(tb);
+		SetBkMode(dc, TRANSPARENT);
+		SetTextColor(dc, RGB(245, 245, 245));
+		TextOutW(dc, lx + padX, ly + padY, tip, len);
+		SelectObject(dc, oldFont);
+	}
+}
+
 static void PaintSnip(HDC target)
 {
 	BitBlt(SnipBack, 0, 0, SnipW, SnipH, SnipDim, 0, 0, SRCCOPY);
-	if (Selecting) {
-		RECT r = SelRect();
+	if (Selecting && SnipMode == MODE_FREE && FreeCount > 1) {
+		RECT r = FreeBounds();
 		int w = r.right - r.left, h = r.bottom - r.top;
+		// The outline's inside shows bright (closed straight back to the start), the rest stays dim
+		BeginPath(SnipBack);
+		Polygon(SnipBack, FreePts, FreeCount);
+		EndPath(SnipBack);
+		SetPolyFillMode(SnipBack, WINDING);
+		SelectClipPath(SnipBack, RGN_COPY);
 		BitBlt(SnipBack, r.left, r.top, w, h, SnipBright, r.left, r.top, SRCCOPY);
-		HBRUSH white = GetStockObject(WHITE_BRUSH);
-		FrameRect(SnipBack, &r, white);
+		SelectClipRgn(SnipBack, NULL);
+		HPEN pen = CreatePen(PS_SOLID, max(1, (int)(1.5f * SnipScale + 0.5f)), RGB(255, 255, 255));
+		HGDIOBJ oldPen = SelectObject(SnipBack, pen);
+		Polyline(SnipBack, FreePts, FreeCount);
+		SelectObject(SnipBack, oldPen);
+		DeleteObject(pen);
+		// The rectangle the shot will have
+		HPEN dash = CreatePen(PS_DOT, 1, RGB(200, 200, 200));
+		oldPen = SelectObject(SnipBack, dash);
+		HGDIOBJ oldBrush = SelectObject(SnipBack, GetStockObject(NULL_BRUSH));
+		SetBkMode(SnipBack, TRANSPARENT);
+		Rectangle(SnipBack, r.left, r.top, r.right, r.bottom);
+		SelectObject(SnipBack, oldPen); SelectObject(SnipBack, oldBrush);
+		DeleteObject(dash);
+	}
+	if (Selecting) {
+		RECT r = SnipMode == MODE_FREE ? FreeBounds() : SelRect();
+		int w = r.right - r.left, h = r.bottom - r.top;
+		if (SnipMode == MODE_RECT) {
+			BitBlt(SnipBack, r.left, r.top, w, h, SnipBright, r.left, r.top, SRCCOPY);
+			HBRUSH white = GetStockObject(WHITE_BRUSH);
+			FrameRect(SnipBack, &r, white);
+		}
 
 		// Size label in a dark pill below the box (above it near the bottom edge)
 		wchar_t label[32];
@@ -491,6 +702,8 @@ static void PaintSnip(HDC target)
 		SetTextColor(SnipBack, RGB(245, 245, 245));
 		TextOutW(SnipBack, lx + padX, ly + padY, label, len);
 		SelectObject(SnipBack, oldFont);
+	} else {
+		PaintToolbar(SnipBack); // Hidden while dragging, so it never covers the selection
 	}
 	BitBlt(target, 0, 0, SnipW, SnipH, SnipBack, 0, 0, SRCCOPY);
 }
@@ -507,19 +720,37 @@ static LRESULT CALLBACK SnipProcedure(HWND hwnd, UINT message, WPARAM wparam, LP
 			EndPaint(hwnd, &ps);
 			return 0;
 		}
-		case WM_LBUTTONDOWN:
+		case WM_LBUTTONDOWN: {
+			POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+			int button = ToolButtonAt(pt);
+			if (button >= 0) { SetSnipMode(button); return 0; }
+			if (PtInRect(&ToolBar, pt)) return 0;
 			SetCapture(hwnd);
 			Selecting = true;
-			SelFrom = SelTo = (POINT){GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+			ToolHover = -1;
+			SelFrom = SelTo = pt;
+			FreeCount = 0;
+			if (SnipMode == MODE_FREE) AddFreePoint(pt);
 			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
-		case WM_MOUSEMOVE:
+		}
+		case WM_MOUSEMOVE: {
+			POINT pt = {max(0, min(SnipW - 1, GET_X_LPARAM(lparam))), max(0, min(SnipH - 1, GET_Y_LPARAM(lparam)))};
 			if (Selecting) {
-				SelTo.x = max(0, min(SnipW - 1, GET_X_LPARAM(lparam)));
-				SelTo.y = max(0, min(SnipH - 1, GET_Y_LPARAM(lparam)));
+				SelTo = pt;
+				if (SnipMode == MODE_FREE) AddFreePoint(pt);
 				InvalidateRect(hwnd, NULL, FALSE);
+			} else {
+				int hover = ToolButtonAt(pt);
+				if (hover != ToolHover) { ToolHover = hover; InvalidateRect(hwnd, NULL, FALSE); }
 			}
 			return 0;
+		}
+		case WM_SETCURSOR: {
+			POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+			if (!Selecting && PtInRect(&ToolBar, pt)) { SetCursor(LoadCursorW(NULL, IDC_ARROW)); return TRUE; }
+			break;
+		}
 		case WM_LBUTTONUP:
 			if (Selecting) FinishSnip();
 			return 0;
@@ -528,6 +759,9 @@ static LRESULT CALLBACK SnipProcedure(HWND hwnd, UINT message, WPARAM wparam, LP
 			return 0;
 		case WM_KEYDOWN:
 			if (wparam == VK_ESCAPE) EndSnip();
+			else if (!Selecting && wparam == 'R') SetSnipMode(MODE_RECT);
+			else if (!Selecting && wparam == 'F') SetSnipMode(MODE_FREE);
+			else if (!Selecting && wparam == VK_TAB) SetSnipMode(SnipMode == MODE_RECT ? MODE_FREE : MODE_RECT);
 			return 0;
 		case WM_ACTIVATE:
 			if (LOWORD(wparam) == WA_INACTIVE && !Selecting) EndSnip(); // Switched away (Alt+Tab, Win key)
@@ -577,6 +811,20 @@ static void StartSnip(void)
 	UINT dpiX = 96, dpiY = 96;
 	GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
 	SnipFont = CreateFontW(-(int)(13 * dpiX / 96), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Variable Text");
+
+	// Toolbar at the top centre of the screen the mouse is on
+	SnipMode = MODE_RECT; // Free-drag only when picked for this capture
+	SnipScale = dpiX / 96.0f;
+	MONITORINFO mi = {sizeof mi};
+	GetMonitorInfoW(monitor, &mi);
+	float sc = SnipScale;
+	int bw = (int)(44 * sc), bh = (int)(34 * sc), pad = (int)(4 * sc);
+	int tw = 2 * bw + 3 * pad, th = bh + 2 * pad;
+	int tx = (mi.rcMonitor.left + mi.rcMonitor.right) / 2 - SnipX - tw / 2, ty = mi.rcMonitor.top - SnipY + (int)(16 * sc);
+	ToolBar = (RECT){tx, ty, tx + tw, ty + th};
+	for (int i = 0; i < 2; i++) ToolBtn[i] = (RECT){tx + pad + i * (bw + pad), ty + pad, tx + pad + i * (bw + pad) + bw, ty + pad + bh};
+	ToolHover = -1;
+	FreeCount = 0;
 
 	Selecting = false;
 	Snip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"ShotPeekSnip", L"ShotPeek capture", WS_POPUP,
