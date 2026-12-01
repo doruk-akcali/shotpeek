@@ -392,26 +392,17 @@ static POINT     SelFrom, SelTo;          // Client coordinates
 // R / F / Tab (Doruk, 2026-12-01). Free-drag: the dragged outline is cut out of its smallest fitting
 // rectangle, and the parts outside the outline are filled with the shot's background colour.
 enum { MODE_RECT, MODE_FREE };
-static int       SnipMode;                // Remembered between captures (HKCU\Software\ShotPeek, Mode)
+static int       SnipMode;                // Every capture starts as a rectangle (Doruk, 2026-12-01)
 static POINT    *FreePts;                 // Free-drag outline, client coordinates
 static int       FreeCount, FreeCap;
 static RECT      ToolBar, ToolBtn[2];     // Toolbar and its two buttons, client coordinates
 static int       ToolHover = -1;          // Button under the mouse, or -1
 static float     SnipScale = 1;           // Display scale of the monitor the toolbar is on
 
-static void LoadSnipMode(void)
-{
-	DWORD v = 0, size = sizeof v;
-	if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\ShotPeek", L"Mode", RRF_RT_REG_DWORD, NULL, &v, &size) == ERROR_SUCCESS)
-		SnipMode = v == MODE_FREE ? MODE_FREE : MODE_RECT;
-}
-
 static void SetSnipMode(int mode)
 {
 	if (mode == SnipMode) return;
 	SnipMode = mode;
-	DWORD v = (DWORD)mode;
-	RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\ShotPeek", L"Mode", REG_DWORD, &v, sizeof v);
 	if (Snip) InvalidateRect(Snip, NULL, FALSE);
 }
 
@@ -822,7 +813,7 @@ static void StartSnip(void)
 	SnipFont = CreateFontW(-(int)(13 * dpiX / 96), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Variable Text");
 
 	// Toolbar at the top centre of the screen the mouse is on
-	LoadSnipMode();
+	SnipMode = MODE_RECT; // Free-drag only when picked for this capture
 	SnipScale = dpiX / 96.0f;
 	MONITORINFO mi = {sizeof mi};
 	GetMonitorInfoW(monitor, &mi);
